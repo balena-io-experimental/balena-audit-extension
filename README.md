@@ -1,149 +1,112 @@
 # meta-audit
 
-A balenaOS **hostapp extension** that adds the Linux Audit Framework to the host OS.
+A balenaOS **hostapp extension** that adds the Linux Audit framework to the host OS.
 
-The extension ships `auditd` and its userspace tools (`auditctl`, `ausearch`, `aureport`,
-`autrace`) plus the audisp plugin set, wires audit events into the host journal, and
-installs a baseline ruleset that loads at boot.
+It ships `auditd` and its userspace tools (`auditctl`, `ausearch`, `aureport`,
+`autrace`) plus the audisp plugin set, sends audit events to the host journal, and
+loads a ruleset at boot.
 
-It ships **no kernel**. The only hard requirement is that the running host kernel was
-built with `CONFIG_AUDIT=y` — the extension cannot add audit support to a kernel that
-lacks it.
+**Prerequisite:** the host kernel must have `CONFIG_AUDIT=y` and
+`CONFIG_AUDITSYSCALL=y`. This extension is userspace only — it ships no kernel and
+cannot add audit to a kernel built without it. Check the device type first:
 
-The layer is not board-specific. It was developed and tested on a Raspberry Pi 5
-(aarch64); the one architecture-dependent part is the syscall rules, which are written
-for aarch64 native (`b64`) plus 32-bit compat (`b32`). Targeting another architecture
-means revisiting those `-F arch=` filters.
+```bash
+zcat /proc/config.gz | grep -E 'CONFIG_AUDIT|AUDITSYSCALL'
+```
+
+Both symbols are on for `raspberrypi5` (aarch64) and `generic-amd64` (x86_64),
+even though meta-balena's `BALENA_CONFIGS[audit]` asks for them to be off —
+balena's integrity and LSM config appears to `select` `AUDIT` back on, and
+`do_kernel_resin_checkconfig` only warns when an `=n` request fails to stick. That
+is not a guarantee for every family, hence the check. On a kernel without them
+`auditd` fails to open its netlink socket and exits, visible in
+`journalctl -u auditd`.
+
+The layer is device-type generic. It is a staging ground: the classes and recipes
+here are laid out to match `meta-balena-common`, and move there once
+[meta-balena#3920](https://github.com/balena-os/meta-balena/pull/3920) lands.
+
+For how hostapp extensions are built in general, read
+`docs/host-extensions-development.md` in meta-balena rather than this file.
 
 ---
 
-## Layer contents
+## Contents
 
 | Path | What it contributes |
 |------|---------------------|
-| `recipes-core/images/balena-audit-block.bb` | The extension image itself. Inherits `balena-hostapp-extension`, installs the `auditd` and `audispd-plugins` packages, and sets the hostapp-extension labels (additive, reboot required). |
-| `recipes-security/audit/audit_%.bbappend` | Extends the meta-oe `audit` recipe: enables the audisp syslog dispatcher and installs the baseline ruleset. Version-agnostic (`audit_%`). |
-| `recipes-security/audit/files/10-balena.rules` | The baseline ruleset, installed as `/etc/audit/audit.rules`. |
-| `conf/layer.conf` | Standard layer metadata; compatible with kirkstone and scarthgap. |
+| `classes/balena-audit.bbclass` | The userspace payload: the audit packages, and the `/etc` handling they need |
+| `recipes-core/images/balena-audit-extension.bb` | The extension image. Extend-only |
+| `recipes-security/audit/audit_%.bbappend` | Configures the meta-oe `audit` recipe: dispatcher on, journal-only, ruleset installed |
+| `recipes-security/audit/files/audit.rules` | The ruleset, installed as `/etc/audit/audit.rules` |
+| `conf/templates/kirkstone/` | Build configuration, so the extension is not in the base OS image signature |
 
----
+Depends on `meta-balena` (the extension classes) and
+`meta-openembedded/meta-oe` (the `audit` recipe).
+
+## Building
+
+```bash
+./balena-yocto-scripts/build/balena-build.sh -d raspberrypi5 -i balena-audit-extension \
+    -g "-t layers/meta-audit/conf/templates/kirkstone"
+```
+
+Outputs `balena-audit-extension-<machine>.{tar.gz,docker}` under
+`build/tmp/deploy/images/<machine>/`. Load the `.docker`, not the `.tar.gz`.
+
+Before sideloading, check the labels: `io.balena.image.override` must be **absent
+entirely** (its presence, at any value, is what makes an extension shadow host
+files), and `io.balena.image.kernel-version` / `kernel-abi-id` must not appear on
+the userspace extension. Then check the tarball contains `./etc/audit` and
+nothing else under `./etc`, and no `./var` or `./run`.
 
 ## How it behaves on a device
 
-`auditd` starts from the stock systemd unit shipped by the `audit` recipe — this layer
-adds no unit and no drop-in.
+`auditd` starts from the stock systemd unit; this layer adds no unit and no
+drop-in.
 
-**Events reach the host journal.** The bbappend flips `active = yes` in the stock
-`plugins.d/syslog.conf`, so the dispatcher chain is:
+Events reach the host journal through the dispatcher chain
+`auditd → audisp-syslog → syslog(3) → /dev/log → systemd-journald`, so records
+show up in `journalctl` and can be filtered by their rule key. There is no
+`/var/log/audit/audit.log`: `write_logs` is off, because the extension ships no
+`/var` and the journal is the only sink. Audit records do **not** reach the cloud
+dashboard — the supervisor streams container stdout and managed-service logs, not
+the host journal.
 
-```
-auditd → audisp-syslog → syslog(3) → /dev/log → systemd-journald
-```
+The ruleset loads from `/etc/audit/audit.rules` via the vendor unit's
+`ExecStartPost`, and stays **mutable** (no `-e 2`): a container with
+`cap_add: [AUDIT_CONTROL]` **and** `pid: host` can layer more rules at runtime
+over `NETLINK_AUDIT`. `pid: host` is not optional — `audit_netlink_ok()` checks
+the caller's PID namespace before it checks the capability. Path-based rules
+(`-w`, `-F path=`) cannot be added that way: the kernel resolves the path in the
+caller's mount namespace at insert time.
 
-That means audit records show up in `journalctl` alongside everything else on the host,
-rather than only in a private `audit.log`. Each record carries its rule key, so records
-can be filtered by the `-k` values listed below.
+## The ruleset
 
-**The ruleset loads at boot** from `/etc/audit/audit.rules`, via the vendor unit's
-`ExecStartPost=/sbin/auditctl -R /etc/audit/audit.rules`.
+Rules are cleared at load (`-D`), the backlog buffer is 8192, and overflow
+triggers `printk` rather than a kernel panic (`-f 1`).
 
-**The ruleset is mutable** — it does not end with `-e 2`, so a privileged application
-container can layer additional rules at runtime with `auditctl`.
+One watch, for now: `/mnt/boot/system-connections` (`-p wa`, key
+`system_connections`) — NetworkManager profiles, so Wi-Fi credentials and
+connectivity config, on the boot partition on every device type. A watch on a
+directory covers its subtree.
 
----
+Deliberately **no `-F arch=` syscall rules**. They are noisy — every syscall rule
+is evaluated on every syscall of every process — and they are not portable:
+syscall names differ per architecture (aarch64 has no `chown`; 32-bit arm does),
+and `auditctl -R` stops at the first line it cannot parse, so one arch-wrong line
+silently drops every rule after it. Keep that constraint when the ruleset grows,
+and add new lines *after* the watches.
 
-## Baseline ruleset
+## Status
 
-Control settings: rules are cleared at load (`-D`), the kernel backlog buffer is 8192,
-and backlog overflow triggers a `printk` rather than a kernel panic (`-f 1`).
-
-| What | Key | Why |
-|------|-----|-----|
-| `init_module`, `finit_module`, `delete_module` | `modules` | Kernel module load/unload is the classic root-level persistence and rootkit vector. |
-| `settimeofday`, `clock_settime`, `adjtimex` (plus the `*_time64` variants on `b32`) | `time` | Clock manipulation invalidates the timeline of every other record. |
-| `mount` | `mounts` | New mounts change what the rest of the filesystem rules actually see. |
-| `/mnt/boot/config.json` | `balena_config` | Device identity and provisioning config. |
-| `/mnt/boot/system-connections` | `system_connections` | NetworkManager connection profiles — WiFi credentials and connectivity config. A watch on a directory covers its subtree, so one rule catches any profile added, edited or removed. |
-
-Syscall rules are duplicated per architecture, `b64` before `b32`, so that on a kernel
-without `CONFIG_COMPAT` the rejected `b32` lines do not take the native rules down with
-them. Syscalls sharing a filter, action, key and field set are combined into a single
-rule, per the auditctl(8) performance guidance: every syscall rule is evaluated on every
-syscall of every process, whereas `-w` watches are only evaluated on filesystem
-operations.
-
-Watches on `/etc/passwd`, `/etc/shadow`, `/etc/group`, `/etc/sudoers` and `/etc/sudoers.d`
-are present but **commented out**. A watch on a path that does not exist at load time
-errors, and that error can stop the remainder of the ruleset from loading. Confirm each
-path exists on the target host before enabling it. The same caveat applies to the two
-`/mnt/boot` watches above: they only resolve once the boot partition is mounted.
-
----
-
-## Design constraints
-
-**The rootfs is read-only at runtime.** A hostapp extension composes into the rootfs at
-boot and never mutates it afterwards, so every file must be correct as a static build
-artifact. This is why the ruleset is installed directly as `/etc/audit/audit.rules`
-instead of using `rules.d` + `augenrules`: `augenrules` is a runtime generator that
-*writes* the compiled ruleset back to `audit.rules`, which cannot work on a read-only
-filesystem. Pre-placing the finished artifact needs no generator, no systemd drop-in, and
-no edit to the vendor unit.
-
-**Modifications go in a `.bbappend`, not a second recipe.** Everything this layer changes
-lives under `${sysconfdir}/audit/`, which the `audit` recipe already owns. A separate
-recipe writing those paths would collide at rootfs assembly.
-
-**`syslog.conf` is edited in place, not shipped.** The stock file installed by
-`audispd-plugins` is authoritative for the plugin's path, type and arguments in whatever
-audit version gets built; `sed`-ing only the `active` line means this layer cannot drift
-from it.
-
----
-
-## Required temporary patch: additive extension labels
-
-This extension is **additive** (extend-only): it adds files to the host rootfs and must
-never shadow existing host files.
-
-Additivity is decided by the **presence** of the `io.balena.image.override` label on the
-extension image, not by its value. A high number does not mean "low priority" — any value
-at all, including an empty one, makes the extension mount as an override that can shadow
-host paths.
-
-The pinned meta-balena in this tree defaults `HOSTAPP_EXTENSION_LABEL_OVERRIDE ?= "100"`
-in `balena-hostapp-extension.bbclass` and always emits the label. Setting the variable to
-`""` in the image recipe — as `balena-audit-block.bb` does — is therefore **not enough on
-its own**.
-
-The patch `0001-hostapp-extension-additive-default.patch` (kept with the extension
-workspace, alongside this BSP checkout) backports the behaviour of meta-balena PR #3905:
-it flips the class default to empty and emits the `--change` for the label only when a
-priority is explicitly set.
-
-Apply it to `layers/meta-balena/meta-balena-common/classes/balena-hostapp-extension.bbclass`
-**after** submodule initialisation and **before** every build. A `git submodule update`
-silently reverts it, so re-apply it on every fresh checkout — ideally wired into the build
-script right after the submodule step.
-
-**Acceptance check.** Inspect the labels on the built image before sideloading it. They
-should contain `io.balena.image.class=overlay`, `io.balena.image.store=data`,
-`io.balena.update.requires-reboot=1` and `io.balena.image.os-version=<version>` — and the
-`io.balena.image.override` key must be **absent entirely**. If it appears, with any value,
-the patch did not take; fix that before touching a device.
-
-This section is temporary. Once the upstream change lands in the pinned meta-balena, drop
-the patch and delete this section.
-
----
-
-## Status and limitations
-
-- Hostapp extensions are an **experimental, sideload-only** surface today. Label and
-  removal semantics may change once the feature lands upstream; re-verify against
-  upstream before relying on any of this.
-- There is **no clean development-time unload**. Removing a sideloaded extension is not a
-  single action — the container record, the on-disk overlay state, and boot-time
-  composition all have to stay in sync.
-- Layering additional rules at runtime from a privileged container is expected to work
-  (the ruleset is deliberately left mutable) but has **not been verified**.
+- **Verified:** on Raspberry Pi 5 (aarch64), through v2.
+- The kernel prerequisite is **not** solved here, by choice. If a device type
+  turns up with audit off, the fix is a config fragment merged through
+  `kernel-balena-override` — which runs after meta-balena's config pass and
+  hard-fails if a requested symbol does not land — carried by that BSP's
+  extension kernel. `CONFIG_AUDITSYSCALL` would be needed even for a
+  watches-only ruleset, because `-w` compiles down to an exit-filter path rule.
+- Hostapp extensions are **experimental and sideload-only**. Label and removal
+  semantics may still change; re-verify against upstream.
+- There is **no clean development-time unload** of a sideloaded extension.

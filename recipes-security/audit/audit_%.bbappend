@@ -1,58 +1,38 @@
-# audit_%.bbappend  (meta-audit)
+# Extends the meta-oe `audit` recipe: enable the audisp syslog dispatcher, make
+# the journal the only sink, and ship a static ruleset.
 #
-# Extends the meta-oe `audit` recipe so that, on a balenaOS hostapp-extension
-# image, audit events flow to the host journal and a baseline ruleset is loaded
-# at boot:
+# A .bbappend rather than a second recipe because everything here lives under
+# ${sysconfdir}/audit/, which `audit` already owns — a second recipe writing
+# those paths would collide at rootfs assembly. `audit_%` survives version bumps.
 #
-#   (1) enable the audisp syslog dispatcher
-#         audisp-syslog -> syslog(3) -> /dev/log -> systemd-journald
-#   (2) ship a static baseline ruleset that the stock auditd.service loads.
-#
-# ---------------------------------------------------------------------------
-# Why a .bbappend (not a separate recipe)
-#   Everything touched here lives under ${sysconfdir}/audit/, which the `audit`
-#   recipe already owns. Modifying those files from within the SAME recipe
-#   avoids the file-ownership conflict a second recipe would hit at rootfs
-#   assembly. `audit_%` is version-agnostic, so this survives upstream bumps.
-#
-# ---------------------------------------------------------------------------
-# The balenaOS rootfs is read-only at runtime: an extension composes into it at
-# boot, never afterwards, so every file must be correct as a static build
-# artifact. That drives both choices below.
-#
-#   * syslog.conf — sed the stock file that audispd-plugins installs, flipping
-#     only `active`, rather than shipping our own copy. The stock file is
-#     authoritative for the plugin path/type/args of whatever audit version is
-#     built, so this cannot drift.
-#
-#   * rules — installed directly as /etc/audit/audit.rules, the file the stock
-#     auditd.service already loads:
-#         ExecStartPost=/sbin/auditctl -R /etc/audit/audit.rules
-#     rules.d + augenrules is deliberately not used: augenrules is a runtime
-#     generator that *writes* the compiled set back to audit.rules, which is
-#     read-only here. Pre-placing the final artifact needs no generator, no
-#     systemd drop-in, and no edit to the vendor unit. The ruleset is mutable
-#     (no `-e 2`) so a privileged container can still layer rules via auditctl.
-#
-# ---------------------------------------------------------------------------
-# Files (via SRC_URI file:// -> ${WORKDIR})
-#   files/10-balena.rules  ->  ${sysconfdir}/audit/audit.rules   (owned by auditd)
+# The configs are sed-ed in place rather than shipped, so this cannot drift from
+# the plugin path/type/args of whatever audit version is built.
 
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 
+# file:// unpacks to ${WORKDIR} on kirkstone, ${UNPACKDIR} on scarthgap.
 SRC_URI += " \
-    file://10-balena.rules \
+    file://audit.rules \
 "
 
 do_install:append() {
-    # (1) Enable the audisp syslog dispatcher in the stock plugin config.
-    #     Fails loudly if the file is absent (would mean audispd-plugins is not
-    #     in IMAGE_INSTALL / the audit version changed the layout).
+    # audisp-syslog -> syslog(3) -> /dev/log -> systemd-journald
     sed -i 's/^active\s*=.*/active = yes/' \
         ${D}${sysconfdir}/audit/plugins.d/syslog.conf
 
-    # (2) Install the static baseline ruleset as audit.rules so the stock
-    #     auditd.service ExecStartPost loads it at boot (no augenrules).
-    install -m 0640 ${WORKDIR}/10-balena.rules \
+    # The dispatcher above is the only transport, and balena-hostapp-extension
+    # strips /var from the extension rootfs, so /var/log/audit/audit.log would
+    # have neither readers nor a directory to live in.
+    sed -i 's/^write_logs\s*=.*/write_logs = no/' \
+        ${D}${sysconfdir}/audit/auditd.conf
+    grep -q '^write_logs = no$' ${D}${sysconfdir}/audit/auditd.conf || \
+        bbfatal "write_logs not set in auditd.conf: no line matched, audit.log would still be opened"
+
+    # Installed as audit.rules, not rules.d/, because the stock auditd.service
+    # loads exactly this path read-only at boot:
+    #     ExecStartPost=/sbin/auditctl -R /etc/audit/audit.rules
+    # augenrules cannot be used: it *writes* the compiled set back to
+    # audit.rules, and the rootfs is read-only at runtime.
+    install -m 0640 ${WORKDIR}/audit.rules \
         ${D}${sysconfdir}/audit/audit.rules
 }
